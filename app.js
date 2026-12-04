@@ -1,22 +1,3 @@
-import { initializeApp } from "firebase/app";
-import { getAnalytics } from "firebase/analytics";
-import { 
-    getFirestore, 
-    collection, 
-    onSnapshot, 
-    doc, 
-    setDoc, 
-    deleteDoc,
-    enableIndexedDbPersistence
-} from "firebase/firestore";
-import {
-    getAuth,
-    signInWithEmailAndPassword,
-    createUserWithEmailAndPassword,
-    onAuthStateChanged,
-    signOut
-} from "firebase/auth";
-
 const firebaseConfig = {
   apiKey: "AIzaSyCm3RfRMKUFlbLLnalqyyzaUAnQl2hzhVU",
   authDomain: "gestion-turnos-30931.firebaseapp.com",
@@ -27,15 +8,11 @@ const firebaseConfig = {
   measurementId: "G-Y793SYC5SE"
 };
 
-const app = initializeApp(firebaseConfig);
-const analytics = getAnalytics(app);
-const db = getFirestore(app);
-const auth = getAuth(app);
-
-// Activar persistencia local para no perder datos si recarga sin conexión o con errores
-enableIndexedDbPersistence(db).catch((err) => {
-    console.warn("Persistencia local no disponible:", err);
-});
+let auth;
+let db;
+let collection, onSnapshot, doc, setDoc, deleteDoc;
+let signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut;
+let isDemo = false;
 
 // State
 let workers = [];
@@ -67,22 +44,26 @@ function isHabil(dateStr) {
     return true;
 }
 
-function calculateAnnualUsage(workerId, year) {
-    let usedV = 0, usedAP = 0, usedDC = 0;
-    for (const key in leaves) {
-        if (key.startsWith(workerId + '_' + year)) {
-            const dateStr = key.split('_')[1];
-            const type = leaves[key].type;
-            if (type === 'V') {
-                if (isHabil(dateStr)) usedV++;
-            } else if (type === 'AP') {
-                usedAP++;
-            } else if (type === 'DC') {
-                usedDC++;
-            }
-        }
+const leaveLabels = { V: 'Vacaciones', AP: 'Asuntos propios', DC: 'Días de Canarias', SS: 'Semana Santa', NAV: 'Navidad' };
+
+function canUsePreviousYear(type) {
+    return type === 'V' || type === 'AP';
+}
+
+function annualBalances(worker, year, skipDate) {
+    const configured = worker.balances?.[year];
+    const totals = { V: configured?.V, AP: configured?.AP, DC: 5, SS: 3, NAV: 3 };
+    const used = { V: 0, AP: 0, DC: 0, SS: 0, NAV: 0 };
+    const prefix = worker.id + '_';
+    for (const [key, leave] of Object.entries(leaves)) {
+        if (!key.startsWith(prefix) || !Object.hasOwn(used, leave.type)) continue;
+        const date = key.slice(prefix.length);
+        const chargeYear = canUsePreviousYear(leave.type) && leave.balanceYear
+            ? leave.balanceYear : date.slice(0, 4);
+        if (String(chargeYear) !== String(year) || date === skipDate) continue;
+        if (leave.type !== 'V' || isHabil(date)) used[leave.type]++;
     }
-    return { usedV, usedAP, usedDC };
+    return { totals, used };
 }
 
 // Time helpers
@@ -242,7 +223,7 @@ function renderWorkerList() {
             </span>
             <div>
                 <button class="btn-icon" onclick="openInfoModal('${w.id}', '${viewYear}')" title="Resumen Anual"><i class="fa-solid fa-list-check" style="font-size:12px;"></i></button>
-                ${isOwner ? `<button class="btn-icon" onclick="deleteWorker('${w.id}')" title="Eliminar"><i class="fa-solid fa-trash" style="font-size:12px;"></i></button>` : ''}
+                ${isOwner && !isDemo ? `<button class="btn-icon" onclick="deleteWorker('${w.id}')" title="Eliminar"><i class="fa-solid fa-trash" style="font-size:12px;"></i></button>` : ''}
             </div>
         `;
         workerList.appendChild(li);
@@ -253,6 +234,14 @@ function renderCalendar() {
     const year = currentDate.getFullYear();
     const month = currentDate.getMonth();
     
+    const actualYear = new Date().getFullYear();
+    const owner = workers.find(w => w.uid === auth.currentUser?.uid);
+    const notice = document.getElementById('annual-notice');
+    notice.hidden = !owner || !!owner.balances?.[actualYear];
+    if (!notice.hidden) {
+        document.getElementById('annual-notice-text').textContent = 'Indica tus días de vacaciones y asuntos propios de ' + actualYear + '.';
+        document.getElementById('annual-config').onclick = () => window.openBalanceModal(owner.id, actualYear);
+    }
     const monthNames = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
     currentMonthDisplay.textContent = `${monthNames[month]} ${year}`;
     
@@ -261,6 +250,9 @@ function renderCalendar() {
     // Update grid templates
     calendarHeader.style.gridTemplateColumns = `200px repeat(${daysInMonth}, minmax(40px, 1fr))`;
     
+    const today = new Date();
+    const todayDay = today.getFullYear() === year && today.getMonth() === month ? today.getDate() : 0;
+
     // Render Header
     calendarHeader.innerHTML = '<div class="worker-name-cell" style="border-right: 1px solid var(--border); font-weight: bold; justify-content: center; border-top-left-radius: 16px;">Funcionarios</div>';
     
@@ -273,6 +265,7 @@ function renderCalendar() {
         
         const headerDiv = document.createElement('div');
         headerDiv.className = `day-header ${isWeekend ? 'weekend' : ''}`;
+        headerDiv.classList.toggle('is-today', d === todayDay);
         headerDiv.innerHTML = `<span>${dayNames[dayOfWeek]}</span><strong>${d}</strong>`;
         calendarHeader.appendChild(headerDiv);
     }
@@ -295,15 +288,24 @@ function renderCalendar() {
         
         const isOwner = auth.currentUser && worker.uid === auth.currentUser.uid;
         
-        const balances = worker.balances || {};
-        if (!balances[year.toString()]) {
-            const warningBtn = isOwner ? `<button class="btn-icon" style="color: var(--shift-t); padding: 4px;" onclick="openBalanceModal('${worker.id}', '${year}')" title="Configurar Año ${year}"><i class="fa-solid fa-triangle-exclamation"></i></button>` : '<i class="fa-solid fa-triangle-exclamation" style="color:var(--text-secondary); font-size:12px; margin-left:4px;" title="Aún no ha configurado este año"></i>';
-            nameCell.innerHTML = `<span>${worker.name}</span> ${warningBtn}`;
-        } else {
-            nameCell.textContent = worker.name;
+        nameCell.textContent = worker.name;
+        if (isOwner) {
+            const edit = document.createElement('button');
+            edit.className = 'btn btn-secondary quota-edit';
+            edit.textContent = worker.balances?.[year] ? 'Editar cupos' : 'Configurar cupos';
+            edit.onclick = () => window.openBalanceModal(worker.id, year);
+            nameCell.appendChild(edit);
         }
-        
+
         row.appendChild(nameCell);
+        const weekdays = document.createElement('div');
+        weekdays.className = 'mobile-weekdays';
+        for (const label of ['L', 'M', 'X', 'J', 'V', 'S', 'D']) {
+            const day = document.createElement('span');
+            day.textContent = label;
+            weekdays.appendChild(day);
+        }
+        row.appendChild(weekdays);
         
         for (let d = 1; d <= daysInMonth; d++) {
             const date = new Date(year, month, d);
@@ -315,10 +317,15 @@ function renderCalendar() {
             const shift = getShiftForDate(worker.cycleStartDate, date);
             const leave = getLeaveForDate(worker.id, dateStr);
             
-            const cell = document.createElement('div');
+            const cell = document.createElement(isOwner ? 'button' : 'div');
             cell.className = `day-cell ${isWeekend ? 'weekend' : ''}`;
             
+            cell.classList.toggle('is-today', d === todayDay);
+            cell.dataset.day = d;
+            if (d === 1) cell.style.setProperty('--first-column', (dayOfWeek + 6) % 7 + 1);
+            cell.setAttribute('aria-label', [worker.name, dateStr, leave?.type || shift].filter(Boolean).join(', '));
             if (isOwner) {
+                cell.type = 'button';
                 cell.onclick = () => openLeaveModal(worker, date, dateStr, shift, leave);
             } else {
                 cell.style.cursor = 'default';
@@ -368,18 +375,21 @@ function renderCalendar() {
 
 // Navigation
 function prevMonth() {
-    currentDate.setMonth(currentDate.getMonth() - 1);
+    currentDate.setMonth(currentDate.getMonth() - 1, 1);
     renderCalendar();
+    renderWorkerList();
 }
 
 function nextMonth() {
-    currentDate.setMonth(currentDate.getMonth() + 1);
+    currentDate.setMonth(currentDate.getMonth() + 1, 1);
     renderCalendar();
+    renderWorkerList();
 }
 
 function goToToday() {
     currentDate = new Date();
     renderCalendar();
+    renderWorkerList();
 }
 
 // Worker Modal
@@ -410,7 +420,6 @@ document.getElementById('worker-form').addEventListener('submit', async (e) => {
     const currentYear = new Date().getFullYear().toString();
     const v = parseInt(document.getElementById('worker-v').value, 10);
     const ap = parseInt(document.getElementById('worker-ap').value, 10);
-    const dc = parseInt(document.getElementById('worker-dc').value, 10);
     
     const newId = Date.now().toString();
     const user = auth.currentUser;
@@ -425,7 +434,7 @@ document.getElementById('worker-form').addEventListener('submit', async (e) => {
             name,
             cycleStartDate: startDate,
             balances: {
-                [currentYear]: { V: v, AP: ap, DC: dc }
+                [currentYear]: { V: v, AP: ap }
             }
         });
         currentWorkerProfile = true; // Para que no obligue a abrir
@@ -449,72 +458,43 @@ async function deleteWorker(id) {
 }
 
 // Leave Modal
-// Variables globales para la previsualización en vivo
-let currentLeaveModalState = {
-    workerId: null,
-    year: null,
-    baseLeftV: 0,
-    baseLeftAP: 0,
-    baseLeftDC: 0,
-    originalType: null,
-    isHabil: false
-};
+let currentLeaveModalState;
+
+function updateLeaveYears(preferredYear) {
+    const { worker, dateStr } = currentLeaveModalState;
+    const type = document.getElementById('leave-type').value;
+    const year = Number(dateStr.slice(0, 4));
+    const select = document.getElementById('leave-year');
+    select.replaceChildren(new Option(String(year), String(year)));
+    const previous = annualBalances(worker, year - 1, dateStr);
+    const remaining = previous.totals[type] - previous.used[type];
+    const saved = getLeaveForDate(worker.id, dateStr);
+    const keepSaved = saved?.type === type && Number(saved.balanceYear) === year - 1;
+    if (canUsePreviousYear(type) && (remaining > 0 || keepSaved)) {
+        select.add(new Option((year - 1) + ' · Saldo anterior', String(year - 1)));
+        if (Number(preferredYear) === year - 1) select.value = String(year - 1);
+    }
+    document.getElementById('leave-year-group').hidden = !canUsePreviousYear(type);
+}
 
 function updateLeaveModalPreview() {
-    const info = document.getElementById('leave-modal-info');
-    if (!currentLeaveModalState.year) return;
-    
-    const newType = document.getElementById('leave-type').value;
-    let previewV = currentLeaveModalState.baseLeftV;
-    let previewAP = currentLeaveModalState.baseLeftAP;
-    let previewDC = currentLeaveModalState.baseLeftDC;
-    
-    // Si el turno original era una de estas, se la devolvemos temporalmente para el cálculo
-    if (currentLeaveModalState.originalType === 'V' && currentLeaveModalState.isHabil) previewV++;
-    if (currentLeaveModalState.originalType === 'AP') previewAP++;
-    if (currentLeaveModalState.originalType === 'DC') previewDC++;
-    
-    // Si la nueva selección es una de estas, se la restamos
-    if (newType === 'V' && currentLeaveModalState.isHabil) previewV--;
-    if (newType === 'AP') previewAP--;
-    if (newType === 'DC') previewDC--;
-    
-    const worker = workers.find(w => w.id === currentLeaveModalState.workerId);
-    
-    // Si el resultado es negativo, lo ponemos en rojo
-    const vColor = previewV < 0 ? 'var(--absence)' : 'var(--shift-l)';
-    const apColor = previewAP < 0 ? 'var(--absence)' : 'var(--shift-l)';
-    const dcColor = previewDC < 0 ? 'var(--absence)' : 'var(--shift-l)';
-    
-    const balanceText = `<br><span style="font-size:13px; display:inline-block; margin-top:6px;"><strong>Quedan en ${currentLeaveModalState.year}:</strong> <span style="color:${vColor}">${previewV} V</span> | <span style="color:${apColor}">${previewAP} AP</span> | <span style="color:${dcColor}">${previewDC} DC</span></span>`;
-    
-    info.innerHTML = `<strong>Funcionario:</strong> ${worker.name}<br><strong>Día:</strong> ${currentLeaveModalState.dateStr}<br><strong>Turno original:</strong> ${currentLeaveModalState.shift || 'Ninguno'}${balanceText}`;
+    const { worker, dateStr, shift } = currentLeaveModalState;
+    const type = document.getElementById('leave-type').value;
+    const year = document.getElementById('leave-year').value;
+    const { totals, used } = annualBalances(worker, year, dateStr);
+    if (Object.hasOwn(used, type) && (type !== 'V' || isHabil(dateStr))) used[type]++;
+    const amounts = Object.keys(totals).map(code => totals[code] == null
+        ? code + ' pendiente' : (totals[code] - used[code]) + ' ' + code);
+    document.getElementById('leave-modal-info').textContent =
+        worker.name + ' · ' + dateStr + ' · Turno ' + (shift || 'sin asignar') +
+        '\nSaldo tras guardar (' + year + '): ' + amounts.join(' · ');
 }
+
+document.getElementById('leave-year').addEventListener('change', updateLeaveModalPreview);
 
 function openLeaveModal(worker, dateObj, dateStr, shift, currentLeave) {
     const modal = document.getElementById('leave-modal');
-    
-    const year = dateStr.substring(0, 4);
-    
-    currentLeaveModalState = {
-        workerId: worker.id,
-        year: null, // Lo ponemos en null por si no hay balances
-        originalType: currentLeave ? currentLeave.type : null,
-        isHabil: isHabil(dateStr),
-        dateStr: dateStr,
-        shift: shift
-    };
-    
-    const balances = worker.balances || {};
-    if (balances[year]) {
-        const bal = balances[year];
-        const usage = calculateAnnualUsage(worker.id, year);
-        currentLeaveModalState.year = year;
-        currentLeaveModalState.baseLeftV = bal.V - usage.usedV;
-        currentLeaveModalState.baseLeftAP = bal.AP - usage.usedAP;
-        currentLeaveModalState.baseLeftDC = bal.DC - usage.usedDC;
-    }
-    
+    currentLeaveModalState = { worker, dateStr, shift };
     document.getElementById('leave-worker-id').value = worker.id;
     document.getElementById('leave-date').value = dateStr;
     document.getElementById('leave-shift').value = shift || "";
@@ -531,8 +511,7 @@ function openLeaveModal(worker, dateObj, dateStr, shift, currentLeave) {
         document.getElementById('minus-time').value = "";
     }
     
-    updateLeaveModalPreview();
-    toggleHoursField();
+    toggleHoursField(currentLeave?.balanceYear);
     modal.classList.add('active');
 }
 
@@ -541,7 +520,8 @@ function closeLeaveModal() {
     document.getElementById('leave-form').reset();
 }
 
-function toggleHoursField() {
+function toggleHoursField(preferredYear) {
+    updateLeaveYears(preferredYear);
     const type = document.getElementById('leave-type').value;
     const hoursGroup = document.getElementById('hours-group');
     if (type === 'J') {
@@ -569,10 +549,25 @@ document.getElementById('leave-form').addEventListener('submit', async (e) => {
     
     const key = `${workerId}_${dateStr}`;
     
-    if ((type === "NONE" || type === "") && extraMinutes === 0 && minusMinutes === 0) {
+    const charge = canUsePreviousYear(type) ? { balanceYear: Number(document.getElementById('leave-year').value) } : {};
+    const clearLeave = (type === "NONE" || type === "") && extraMinutes === 0 && minusMinutes === 0;
+    if (isDemo) {
+        if (clearLeave) {
+            delete leaves[key];
+        } else {
+            leaves[key] = { ...charge, type: type === "NONE" ? "" : type, hours, extraMinutes, minusMinutes };
+        }
+        renderCalendar();
+        renderWorkerList();
+        closeLeaveModal();
+        return;
+    }
+
+    if (clearLeave) {
         await deleteDoc(doc(db, "leaves", key));
     } else {
         await setDoc(doc(db, "leaves", key), { 
+            ...charge,
             uid: auth.currentUser.uid,
             type: type === "NONE" ? "" : type, 
             hours, 
@@ -608,6 +603,7 @@ function switchTab(tab) {
 }
 
 function renderStats() {
+    if (typeof Chart === 'undefined') return;
     const ctx = document.getElementById('stats-chart').getContext('2d');
     
     const labels = [];
@@ -699,26 +695,11 @@ window.openBalanceModal = function(workerId, year) {
     document.getElementById('balance-year').value = year;
     document.getElementById('balance-year-display').textContent = year;
     
-    const prevYear = (parseInt(year) - 1).toString();
-    const infoP = document.getElementById('balance-modal-info');
-    infoP.innerHTML = "";
-    
-    if (worker.balances && worker.balances[prevYear]) {
-        const prevBal = worker.balances[prevYear];
-        const prevUsage = calculateAnnualUsage(workerId, prevYear);
-        const leftV = Math.max(0, prevBal.V - prevUsage.usedV);
-        const leftAP = Math.max(0, prevBal.AP - prevUsage.usedAP);
-        const leftDC = Math.max(0, prevBal.DC - prevUsage.usedDC);
-        
-        if (leftV > 0 || leftAP > 0 || leftDC > 0) {
-            infoP.innerHTML = `<strong>Aviso:</strong> En ${prevYear} sobraron <strong>${leftV} Vacaciones</strong>, <strong>${leftAP} AP</strong> y <strong>${leftDC} DC</strong>.<br>Añade los que correspondan al total del nuevo año.`;
-        }
-    }
-    
-    document.getElementById('balance-v').value = 22;
-    document.getElementById('balance-ap').value = 6;
-    document.getElementById('balance-dc').value = 1;
-    
+    const configured = worker.balances?.[year];
+    document.getElementById('balance-modal-info').textContent =
+        'Introduce el total asignado a este año. Los días pendientes del anterior se eligen al anotar la ausencia.';
+    document.getElementById('balance-v').value = configured?.V ?? '';
+    document.getElementById('balance-ap').value = configured?.AP ?? '';
     document.getElementById('balance-modal').classList.add('active');
 };
 
@@ -732,16 +713,19 @@ document.getElementById('balance-form').addEventListener('submit', async (e) => 
     const year = document.getElementById('balance-year').value;
     const v = parseInt(document.getElementById('balance-v').value, 10);
     const ap = parseInt(document.getElementById('balance-ap').value, 10);
-    const dc = parseInt(document.getElementById('balance-dc').value, 10);
     
     const worker = workers.find(w => w.id === workerId);
     if (!worker) return;
     
-    const balances = worker.balances || {};
-    balances[year] = { V: v, AP: ap, DC: dc };
-    
+    if (worker.uid !== auth.currentUser?.uid) return;
+    const balances = { [year]: { V: v, AP: ap } };
     try {
-        await setDoc(doc(db, "workers", workerId), { ...worker, balances });
+        if (isDemo) {
+            worker.balances = { ...worker.balances, ...balances };
+            renderCalendar();
+        } else {
+            await setDoc(doc(db, "workers", workerId), { balances }, { merge: true });
+        }
         window.closeBalanceModal();
     } catch (error) {
         alert("Error al guardar: " + error.message);
@@ -762,9 +746,13 @@ window.toggleAuthMode = function(e) {
 
 document.getElementById('auth-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const email = document.getElementById('auth-email').value;
+    if (!auth || isDemo) return;
+    const email = document.getElementById('auth-email').value.trim();
     const password = document.getElementById('auth-password').value;
     const errorDiv = document.getElementById('auth-error');
+    const submit = document.getElementById('auth-submit-btn');
+    submit.disabled = true;
+    errorDiv.textContent = '';
     
     try {
         if (isRegisterMode) {
@@ -777,48 +765,105 @@ document.getElementById('auth-form').addEventListener('submit', async (e) => {
         if (error.code === 'auth/email-already-in-use') msg = "El email ya está registrado.";
         if (error.code === 'auth/invalid-credential') msg = "Email o contraseña incorrectos.";
         if (error.code === 'auth/weak-password') msg = "La contraseña debe tener al menos 6 caracteres.";
+        if (error.code === 'auth/network-request-failed') msg = "No se pudo conectar con Firebase. Comprueba tu conexión a Internet.";
+        if (error.code === 'auth/operation-not-allowed') msg = "El acceso con correo y contraseña está desactivado en Firebase.";
+        if (error.code === 'auth/unauthorized-domain') msg = "Firebase no autoriza el acceso desde esta dirección.";
         errorDiv.textContent = msg;
+    } finally {
+        submit.disabled = false;
     }
+});
+
+const authScreen = document.getElementById('auth-screen');
+const authStatus = document.getElementById('auth-status');
+const demoButton = document.getElementById('demo-btn');
+
+demoButton.addEventListener('click', () => {
+    isDemo = true;
+    stopListeners();
+    auth = { currentUser: { uid: 'demo' } };
+    currentDate = new Date();
+    const year = currentDate.getFullYear();
+    const today = [
+        year,
+        String(currentDate.getMonth() + 1).padStart(2, '0'),
+        String(currentDate.getDate()).padStart(2, '0')
+    ].join('-');
+    currentWorkerProfile = {
+        id: 'demo',
+        uid: 'demo',
+        name: 'Funcionario de ejemplo',
+        cycleStartDate: today,
+        balances: { [year]: { V: 22, AP: 6 } }
+    };
+    workers = [currentWorkerProfile];
+    document.getElementById('demo-banner').hidden = false;
+    authScreen.classList.remove('active');
+    renderWorkerList();
+    renderCalendar();
 });
 
 window.logout = function() {
+    if (isDemo) {
+        location.reload();
+        return;
+    }
     signOut(auth);
 };
 
-onAuthStateChanged(auth, (user) => {
-    if (user) {
-        document.getElementById('auth-screen').classList.remove('active');
-        init();
-    } else {
-        document.getElementById('auth-screen').classList.add('active');
-        stopListeners();
+async function connectAccount() {
+    if (location.protocol === 'file:') {
+        authStatus.textContent = 'Para iniciar sesión, abre TurnosApp desde su dirección web. Puedes ver los cambios en la vista de prueba.';
+        return;
     }
-});
+
+    try {
+        const [firebase, firestore, authentication] = await Promise.all([
+            import('firebase/app'),
+            import('firebase/firestore'),
+            import('firebase/auth')
+        ]);
+        if (isDemo) return;
+
+        ({ collection, onSnapshot, doc, setDoc, deleteDoc } = firestore);
+        ({ signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } = authentication);
+        const app = firebase.initializeApp(firebaseConfig);
+        db = firestore.getFirestore(app);
+        auth = authentication.getAuth(app);
+        firestore.enableIndexedDbPersistence(db).catch(error => {
+            console.warn('Persistencia local no disponible:', error);
+        });
+
+        authentication.onAuthStateChanged(auth, user => {
+            if (isDemo) return;
+            authStatus.textContent = '';
+            document.getElementById('auth-form').hidden = false;
+            document.getElementById('auth-toggle').hidden = false;
+            authScreen.classList.toggle('active', !user);
+            if (user) {
+                init();
+            } else {
+                stopListeners();
+            }
+        });
+    } catch (error) {
+        if (isDemo) return;
+        authStatus.textContent = 'No se pudo iniciar la conexión con Firebase. Puedes ver los cambios en la vista de prueba.';
+        console.error('Error al iniciar Firebase:', error);
+    }
+}
 
 window.openInfoModal = function(workerId, year) {
     const worker = workers.find(w => w.id === workerId);
     if (!worker) return;
     
-    let content = `<strong>Funcionario:</strong> ${worker.name}<br><strong>Año:</strong> ${year}<br><hr style="border:0;border-top:1px solid var(--border);margin:12px 0;">`;
-    
-    const balances = worker.balances || {};
-    if (!balances[year]) {
-        content += `<p style="color: var(--shift-t);">Los días disponibles de ${year} aún no se han configurado. Ve al calendario y pulsa en el icono de advertencia junto a su nombre para configurarlos.</p>`;
-    } else {
-        const bal = balances[year];
-        const usage = calculateAnnualUsage(workerId, year);
-        const leftV = bal.V - usage.usedV;
-        const leftAP = bal.AP - usage.usedAP;
-        const leftDC = bal.DC - usage.usedDC;
-        
-        content += `
-            <div style="margin-bottom:8px;"><strong>Vacaciones (V):</strong> Gastados ${usage.usedV} de ${bal.V}. <span style="color:${leftV<0?'var(--absence)':'var(--shift-l)'}">Quedan ${leftV}</span></div>
-            <div style="margin-bottom:8px;"><strong>Asuntos Particulares (AP):</strong> Gastados ${usage.usedAP} de ${bal.AP}. <span style="color:${leftAP<0?'var(--absence)':'var(--shift-l)'}">Quedan ${leftAP}</span></div>
-            <div style="margin-bottom:8px;"><strong>Días de Canarias (DC):</strong> Gastados ${usage.usedDC} de ${bal.DC}. <span style="color:${leftDC<0?'var(--absence)':'var(--shift-l)'}">Quedan ${leftDC}</span></div>
-        `;
+    const { totals, used } = annualBalances(worker, year);
+    const lines = [worker.name + ' · ' + year];
+    for (const [code, label] of Object.entries(leaveLabels)) {
+        lines.push(totals[code] == null ? label + ': cupo pendiente · utilizados ' + used[code]
+            : label + ': utilizados ' + used[code] + ' de ' + totals[code] + ' · quedan ' + (totals[code] - used[code]));
     }
-    
-    document.getElementById('info-modal-content').innerHTML = content;
+    document.getElementById('info-modal-content').textContent = lines.join('\n');
     document.getElementById('info-modal').classList.add('active');
 };
 
@@ -837,7 +882,4 @@ window.nextMonth = nextMonth;
 window.goToToday = goToToday;
 window.switchTab = switchTab;
 
-window.logout = window.logout;
-window.toggleAuthMode = window.toggleAuthMode;
-
-// Note: init() is now called by onAuthStateChanged
+connectAccount();

@@ -12,7 +12,6 @@
       {
         "imports": {
           "firebase/app": "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js",
-          "firebase/analytics": "https://www.gstatic.com/firebasejs/10.12.0/firebase-analytics.js",
           "firebase/firestore": "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js",
           "firebase/auth": "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js"
         }
@@ -26,7 +25,7 @@
             <div class="logo">
                 <i class="fa-solid fa-calendar-days"></i>
                 <h1>TurnosApp</h1>
-                <button class="btn-close mobile-close-btn" id="sidebar-close" style="margin-left: auto; display: none;"><i class="fa-solid fa-times"></i></button>
+                <button class="btn-close mobile-close-btn" id="sidebar-close" aria-label="Cerrar menú" style="margin-left: auto; display: none;"><i class="fa-solid fa-times"></i></button>
             </div>
             
             <div class="sidebar-section">
@@ -65,6 +64,8 @@
                     <div class="legend-item"><span class="badge absence">LC</span> Libre Compensación</div>
                     <div class="legend-item"><span class="badge absence">E</span> Enfermedad</div>
                     <div class="legend-item"><span class="badge absence">DC</span> Día de Canarias</div>
+                    <div class="legend-item"><span class="badge absence">NAV</span> Navidad</div>
+                    <div class="legend-item"><span class="badge absence">SS</span> Semana Santa</div>
                     <div class="legend-item"><span class="badge absence-partial">J</span> Juicios (Horas)</div>
                 </div>
             </div>
@@ -79,16 +80,21 @@
         <!-- Main Content -->
         <main class="main-content">
             <div class="mobile-header">
-                <button class="btn-icon" id="sidebar-toggle"><i class="fa-solid fa-bars"></i></button>
+                <button class="btn-icon" id="sidebar-toggle" aria-label="Abrir menú"><i class="fa-solid fa-bars"></i></button>
                 <h2 style="font-size: 18px;">TurnosApp</h2>
             </div>
             
+            <p id="demo-banner" class="demo-banner" hidden>Vista de prueba · Datos de ejemplo · Los cambios se borran al salir <button type="button" class="btn btn-secondary" onclick="logout()">Salir</button></p>
+            <div id="annual-notice" class="demo-banner" hidden>
+                <span id="annual-notice-text"></span>
+                <button type="button" class="btn btn-secondary" id="annual-config">Configurar cupos</button>
+            </div>
             <div id="view-calendar" class="view-section active">
                 <header class="header glass-panel">
                     <div class="month-navigation">
-                        <button class="btn btn-icon" onclick="prevMonth()"><i class="fa-solid fa-chevron-left"></i></button>
+                        <button class="btn btn-icon" onclick="prevMonth()" aria-label="Mes anterior"><i class="fa-solid fa-chevron-left"></i></button>
                         <h2 id="current-month-display">Enero 2024</h2>
-                        <button class="btn btn-icon" onclick="nextMonth()"><i class="fa-solid fa-chevron-right"></i></button>
+                        <button class="btn btn-icon" onclick="nextMonth()" aria-label="Mes siguiente"><i class="fa-solid fa-chevron-right"></i></button>
                         <button class="btn btn-secondary ms-2" onclick="goToToday()">Hoy</button>
                     </div>
                     <div class="header-actions">
@@ -141,18 +147,16 @@
                         <div style="display:flex; gap:12px; margin-top:8px;">
                             <div style="flex:1">
                                 <small class="text-muted">Vacaciones</small>
-                                <input type="number" id="worker-v" required value="22" min="0" style="width:100%; margin-top:4px;">
+                                <input type="number" id="worker-v" required min="0" style="width:100%; margin-top:4px;">
                             </div>
                             <div style="flex:1">
                                 <small class="text-muted">A.P.</small>
-                                <input type="number" id="worker-ap" required value="6" min="0" style="width:100%; margin-top:4px;">
+                                <input type="number" id="worker-ap" required min="0" style="width:100%; margin-top:4px;">
                             </div>
-                            <div style="flex:1">
-                                <small class="text-muted">D. Canarias</small>
-                                <input type="number" id="worker-dc" required value="1" min="0" style="width:100%; margin-top:4px;">
-                            </div>
+
                         </div>
                     </div>
+                    <p class="text-muted">Cupos anuales fijos · 5 días de Canarias, 3 de Semana Santa y 3 de Navidad.</p>
                     <div class="form-actions">
                         <button type="button" class="btn btn-secondary" onclick="closeWorkerModal()">Cancelar</button>
                         <button type="submit" class="btn btn-primary">Guardar</button>
@@ -185,11 +189,19 @@
                             <option value="LC">Libre Compensación (LC)</option>
                             <option value="E">Enfermedad (E)</option>
                             <option value="DC">Día de Canarias (DC)</option>
+                            <option value="NAV">Navidad (NAV)</option>
+                            <option value="SS">Semana Santa (SS)</option>
                             <option value="J">Juicios (J)</option>
                             <option value="NONE">Turno Normal / Limpiar Ausencias</option>
                         </select>
                     </div>
                     
+                    <div id="leave-year-group" hidden>
+                        <div class="form-group">
+                            <label for="leave-year">Año del que se descuentan los días</label>
+                            <select id="leave-year"></select>
+                        </div>
+                    </div>
                     <div class="form-group" id="hours-group" style="display: none;">
                         <label for="leave-hours">Horas Utilizadas (para Juicios)</label>
                         <input type="number" id="leave-hours" min="1" max="8" value="8">
@@ -222,7 +234,7 @@
     <div id="balance-modal" class="modal">
         <div class="modal-content glass-panel">
             <div class="modal-header">
-                <h3>Configurar Nuevo Año</h3>
+                <h3>Cupos anuales</h3>
                 <button class="btn-close" onclick="closeBalanceModal()"><i class="fa-solid fa-times"></i></button>
             </div>
             <div class="modal-body">
@@ -242,13 +254,11 @@
                                 <small class="text-muted">A.P.</small>
                                 <input type="number" id="balance-ap" required min="0" style="width:100%; margin-top:4px;">
                             </div>
-                            <div style="flex:1">
-                                <small class="text-muted">D. Canarias</small>
-                                <input type="number" id="balance-dc" required min="0" style="width:100%; margin-top:4px;">
-                            </div>
+
                         </div>
                     </div>
                     
+                    <p class="text-muted">Cupos anuales fijos · 5 días de Canarias, 3 de Semana Santa y 3 de Navidad.</p>
                     <div class="form-actions">
                         <button type="button" class="btn btn-secondary" onclick="closeBalanceModal()">Cancelar</button>
                         <button type="submit" class="btn btn-primary">Guardar</button>
@@ -280,7 +290,8 @@
             <i class="fa-solid fa-calendar-days" style="font-size: 3rem; color: var(--shift-t); margin-bottom: 1rem;"></i>
             <h2 id="auth-title">Iniciar Sesión</h2>
             <p class="text-muted mb-2">Accede para ver y gestionar tus turnos.</p>
-            <form id="auth-form">
+            <p id="auth-status" class="text-muted mb-2" role="status">Conectando con Firebase…</p>
+            <form id="auth-form" hidden>
                 <div class="form-group" style="text-align: left;">
                     <label>Email</label>
                     <input type="email" id="auth-email" required>
@@ -289,15 +300,16 @@
                     <label>Contraseña</label>
                     <input type="password" id="auth-password" required minlength="6">
                 </div>
-                <div id="auth-error" style="color: var(--absence); font-size: 13px; margin-bottom: 10px; font-weight: bold;"></div>
+                <div id="auth-error" role="alert" style="color: var(--absence); font-size: 13px; margin-bottom: 10px; font-weight: bold;"></div>
                 <button type="submit" class="btn btn-primary w-100" id="auth-submit-btn">Entrar</button>
             </form>
-            <p style="margin-top: 1rem; font-size: 14px;">
+            <p id="auth-toggle" hidden style="margin-top: 1rem; font-size: 14px;">
                 <a href="#" id="auth-toggle-link" onclick="toggleAuthMode(event)" style="color: var(--shift-t); text-decoration: none;">¿No tienes cuenta? Regístrate</a>
             </p>
+            <button type="button" class="btn btn-secondary w-100" id="demo-btn" style="margin-top: 1rem;">Ver app de prueba</button>
         </div>
     </div>
 
-    <script type="module" src="app.js"></script>
+    <script src="app.js"></script>
 </body>
 </html>
